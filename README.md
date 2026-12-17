@@ -1,313 +1,257 @@
-<div align="center">
-██████╗ ███████╗██╗   ██╗ ██████╗ ███╗   ██╗██████╗  ██████╗  █████╗ ██████╗ ██████╗
-██╔══██╗██╔════╝██║   ██║██╔═══██╗████╗  ██║██╔══██╗██╔═══██╗██╔══██╗██╔══██╗██╔══██╗
-██║  ██║█████╗  ██║   ██║██║   ██║██╔██╗ ██║██████╔╝██║   ██║███████║██████╔╝██║  ██║
-██║  ██║██╔══╝  ╚██╗ ██╔╝██║   ██║██║╚██╗██║██╔══██╗██║   ██║██╔══██║██╔══██╗██║  ██║
-██████╔╝███████╗ ╚████╔╝ ╚██████╔╝██║ ╚████║██████╔╝╚██████╔╝██║  ██║██║  ██║██████╔╝
-╚═════╝ ╚══════╝  ╚═══╝   ╚═════╝ ╚═╝  ╚═══╝╚═════╝  ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚═════╝
+# DevOnboard
 
-### Stop writing docs manually. Let AI do it in 30 seconds.
+**Turn public GitHub repositories into onboarding documentation, architecture guides, and cross-platform setup scripts.**
 
-[![Python](https://img.shields.io/badge/Python-3.11-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.104-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
-[![React](https://img.shields.io/badge/React-18-61DAFB?style=for-the-badge&logo=react&logoColor=black)](https://reactjs.org)
-[![License](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)](LICENSE)
+DevOnboard inspects a public GitHub repository's file tree, languages, and dependency manifests in one consolidated pass, synthesizes `README.md`, `SETUP.md`, and `ARCHITECTURE.md` via OpenRouter (`openrouter/free`), and deterministically generates `setup.sh`, `setup.ps1`, and conditional `docker-compose.yml` artifacts—packaged in a React + FastAPI application deployed on Vercel.
 
-[ Live Demo](https://devonboard.vercel.app) · [📖 API Docs](https://devonboard-api.onrender.com/docs) · [ Report Bug](https://github.com/pratyushsingh9870-arch/DevOnboard/issues)
+**Live Demo:** [https://devonboard-eta.vercel.app](https://devonboard-eta.vercel.app) · **API Docs:** [https://devonboard-eta.vercel.app/docs](https://devonboard-eta.vercel.app/docs) · **Video Walkthrough:** [DEMO.md](DEMO.md)
 
-</div>
+### Why This Project Exists & Key Engineering Highlights
+- **Consolidated, Concurrent GitHub Inspection:** Parallelizes metadata, commit SHA, recursive Git tree, and primary manifest reads (`ThreadPoolExecutor`), skipping secondary `examples/`/`tests/`/`docs/` manifests when primary app manifests exist.
+- **Commit-SHA Caching with Session Isolation:** Caches public repository documentation in PostgreSQL keyed by `{owner/repo}@{commit_sha}@{generation_version}` while isolating user history via HMAC-signed `HttpOnly` session cookies.
+- **Defensive Integration & Badge Sanitization:** Rejects private repositories, strips unverified AI/external badge URLs, encodes shields.io static badges safely (`-` → `--`), and enforces persistent PostgreSQL fixed-window rate limits.
+- **Single-Click Package Export:** Bundles all generated Markdown and setup script files client-side into a downloadable `.zip` archive.
+
+![DevOnboard Home Page](screenshots/home.png)
 
 ---
 
-## The Problem
-New developer joins your team.
-Week 1: Figuring out what the project does.
-Week 2: Setting up their environment.
-Week 3: Making their first commit.
-2-4 weeks wasted. Every. Single. Time.
+## Application Previews
 
-**DevOnboard fixes this in 30 seconds.**
+| Generated README & Verified Badges | Architecture View |
+|---|---|
+| ![Generated README](screenshots/readme-output.png) | ![Architecture View](screenshots/architecture.png) |
 
----
-
-## How It Works
-BEFORE DevOnboard              AFTER DevOnboard
-─────────────────              ────────────────
- Read scattered docs          Paste GitHub URL
- Manually set up env          Wait 30 seconds
- Ask seniors questions         Get everything:
- 2-4 weeks to first commit       ├── Professional README
-├── Setup scripts (Mac/Win/Docker)
-├── Architecture overview
-└── Installation guide
-                             First commit in 2 days
+| Setup Guide | Session-Scoped Dashboard |
+|---|---|
+| ![Setup Guide](screenshots/setup-guide.png) | ![Repository Dashboard](screenshots/dashboard.png) |
 
 ---
 
-## Features
+## Architecture
 
-| | Feature | What It Does |
-|---|---------|-------------|
-|  | **Smart Analysis** | Reads actual file contents — not just file names |
-|  | **AI Documentation** | GPT-powered README with real context from your code |
-|  | **Script Generator** | Bash + PowerShell + Docker scripts auto-tailored to your stack |
-|  | **Architecture Docs** | Understands and explains your project structure |
-|  | **Tech Detection** | Identifies languages, frameworks, and databases automatically |
-|  | **History** | Every generated doc saved — retrieve anytime via API |
+DevOnboard runs as a single Vercel project using [Vercel Services](vercel.json). Vercel routes `/api/*`, `/health`, `/docs`, `/redoc`, and `/openapi.json` to the FastAPI backend function and serves the React/Vite SPA for all remaining routes.
 
----
+```mermaid
+flowchart LR
+    U["Browser (React + Vite SPA)"]
+    V["Vercel Services Router"]
+    FE["Frontend Service (frontend/dist)"]
+    BE["Backend Service (FastAPI / app.main:app)"]
+    DB[("Neon PostgreSQL")]
+    GH["GitHub REST API (PyGithub)"]
+    AI["OpenRouter API (openrouter/free)"]
 
-## Demo
+    U -->|"Same-origin /api/*, /docs, /health"| V
+    U <-->|"Signed HttpOnly cookie (devonboard_session)"| BE
+    V -->|"Static assets & SPA fallback"| FE
+    V -->|"ASGI requests"| BE
 
-```bash
-# Input
-curl -X POST https://devonboard-api.onrender.com/api/docs/generate-complete \
-  -H "Content-Type: application/json" \
-  -d '{"repo_url": "https://github.com/your/repo"}'
+    BE <-->|"Repositories, docs, doc_cache & rate_limits"| DB
+    BE -->|"Concurrent tree, commit SHA & manifest reads"| GH
+    BE -->|"Cache miss only"| AI
 ```
 
-```json
-// Output (30 seconds later)
-{
-  "success": true,
-  "documentation": {
-    "readme":       "# YourProject\n\n...(500+ word professional README)...",
-    "setup_guide":  "## Prerequisites\n\n...(step-by-step guide)...",
-    "architecture": "## Architecture\n\n...(system overview)..."
-  },
-  "scripts": {
-    "bash":         "#!/bin/bash\n...(Mac/Linux setup script)...",
-    "powershell":   "# Windows Setup\n...(PowerShell script)...",
-    "docker_compose": "version: '3.8'\n...(Docker config)..."
-  }
-}
-```
-## 📸 Application Preview
+---
 
-### Home Page
+## Engineering Decisions
 
-![Home Page](screenshots/home.png)
+### 1. Documentation Generation & Safety Pipeline
+1. **URL & Public-Only Enforcement:** `GitHubService` validates `https://github.com/owner/repo` or `owner/repo` inputs and checks `repo.private` / `repo.visibility` immediately so private repositories accessible to a host `GITHUB_TOKEN` are never read or exposed.
+2. **Sensitive File Filtering:** Paths matching `.env`, `.env.*` (except `.env.example`), `.pem`, `.key`, and credential files are excluded from inspection, and token-like patterns are redacted before any context reaches OpenRouter.
+3. **Structured AI Validation:** `AIService` calls `openrouter/free` with a 90-second timeout and one bounded retry for transient failures, parses `===README===`, `===SETUP===`, and `===ARCHITECTURE===` markers, and raises typed HTTP errors (`429`, `502`, `503`, `504`) instead of saving empty or `null` results.
+4. **Badge Sanitization:** `inject_repo_stats` strips unverified external/AI badge URLs, prefers `license_spdx` (such as `BSD-3-Clause`), encodes shields.io segments (`-` → `--`, `_` → `__`, URL-encoding), and omits language or license badges when metadata is unavailable.
+5. **Template-Based Script Generation:** `ScriptGenerator` creates `setup.sh`, `setup.ps1`, and conditional `docker-compose.yml` (only when a `Dockerfile` or Compose file exists in the repository).
 
-### Generated README
+> **Warning:** Generated scripts (`setup.sh`, `setup.ps1`, and `docker-compose.yml`) are untrusted template-derived outputs and are never executed by DevOnboard. Always review generated scripts and configuration files before running them locally.
 
-![Generated README](screenshots/readme-output.png)
-
-### Setup Guide
-
-![Setup Guide](screenshots/setup-guide.png)
-
-### Architecture View
-
-![Architecture View](screenshots/architecture.png)
+### 2. Commit-SHA Caching & Session Isolation
+- **Cache Key:** Public repository documentation is stored in `doc_cache` under `{owner/repo}@{commit_sha}@{generation_version}` (using `repo.get_branch(default_branch).commit.sha`, with fallback to the Git tree SHA if branch lookup fails).
+- **Invalidation:** New commits on the default branch change `commit_sha`, and incrementing `GENERATION_VERSION` in [docs.py](backend/app/api/docs.py) invalidates older prompt/format outputs across all repositories.
+- **Session Isolation:** Each caller receives an HMAC-signed `HttpOnly` cookie (`devonboard_session`) from the FastAPI backend. `GET /api/repos/list` and `GET /api/docs/repo/{owner}/{repo}` return only `repositories` and `documentation` rows belonging to that caller's verified session, so repeat runs reuse cached generation safely without exposing other visitors' history.
+- **Persistent Rate Limiting:** `rate_limits` stores fixed-window request counters keyed by HMAC-hashed client IP + time window in PostgreSQL (with an in-memory fallback if the database is unreachable), returning `429 Too Many Requests` with `Retry-After`.
 
 ---
 
-##  Tech Stack
+## Tech Stack
 
 | Layer | Technologies |
-|---------|-------------|
-| Frontend | React 18, Tailwind CSS, Axios, React Router |
-| Backend | FastAPI, SQLAlchemy, Pydantic |
-| Database | PostgreSQL |
-| AI | OpenRouter, GPT Models |
-| External APIs | GitHub API |
+|---|---|
+| Frontend | React 19, Vite 8, Tailwind CSS 3, React Router DOM 7, Axios, `react-markdown`, `remark-gfm`, `lucide-react` |
+| Backend | Python 3.12, FastAPI, Uvicorn, SQLAlchemy 2.x, Pydantic Settings, PyGithub, OpenAI Python SDK |
+| Database | Neon PostgreSQL (`psycopg[binary]` v3 in production), SQLite (local fallback) |
+| AI Provider | OpenRouter (`openrouter/free`) |
+| Hosting | Vercel (single-project Vercel Services with Fluid Compute) |
+
 ---
 
-## Getting Started
+## Local Setup (From a Clean Clone)
 
 ### Prerequisites
-- Python 3.11+
-- Node.js 18+
-- GitHub Personal Access Token
-- OpenRouter API Key (free tier available)
+- Python `3.12+` (also verified locally on Python `3.13`)
+- Node.js `18+` and `npm`
+- A GitHub Personal Access Token (public repo read access)
+- An OpenRouter API key
 
-### Installation
+### 1. Backend
 
 ```bash
-# 1. Clone
 git clone https://github.com/pratyushsingh9870-arch/DevOnboard.git
-cd DevOnboard
+cd DevOnboard/backend
 
-# 2. Backend setup
-cd backend
-python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
+python3 -m venv venv
+source venv/bin/activate             # Windows: venv\Scripts\activate
 pip install -r requirements.txt
+pip install -r requirements-dev.txt  # Optional: installs pytest for local tests
 
-# 3. Configure environment
 cp .env.example .env
-# Edit .env with your API keys
+# Add your GITHUB_TOKEN and OPENROUTER_API_KEY in backend/.env (never commit .env)
 
-# 4. Start backend
-python -m uvicorn app.main:app --reload
-# Running at http://127.0.0.1:8000
+python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
 
-# 5. Frontend setup (new terminal)
-cd ../frontend
+### 2. Frontend
+
+In a second terminal:
+
+```bash
+cd DevOnboard/frontend
 npm install
 npm run dev
-# Running at http://localhost:5173
 ```
 
-### Environment Variables
-
-```env
-GITHUB_TOKEN=ghp_your_github_token
-OPENROUTER_API_KEY=sk-or-your_openrouter_key
-SECRET_KEY=your_secret_key
-DATABASE_URL=sqlite:///./devonboard.db
-```
+Open `http://localhost:5173`. [vite.config.js](frontend/vite.config.js) proxies `/api`, `/health`, `/docs`, `/redoc`, and `/openapi.json` to `http://127.0.0.1:8000` to mirror production same-origin routing.
 
 ---
 
-## API Reference
+## Technical Reference (API, Environment & Project Structure)
 
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `POST` | `/api/docs/generate-complete` | Generate full onboarding package |
-| `POST` | `/api/docs/generate-scripts` | Generate setup scripts only |
-| `GET` | `/api/docs/repo/{name}` | Retrieve saved documentation |
-| `POST` | `/api/repos/analyze` | Analyze repository structure |
-| `GET` | `/api/repos/list` | List all analyzed repositories |
-| `GET` | `/api/docs/test` | Test AI connection |
-| `GET` | `/api/repos/test` | Test GitHub connection |
-| `GET` | `/health` | API health check |
+<details>
+<summary>API Endpoints (7 active routes, plus debug-only health checks)</summary>
 
-Full interactive docs: **[/docs](https://devonboard-api.onrender.com/docs)**
+| Method | Endpoint | Rate Limit | Description |
+|---|---|---|---|
+| `POST` | `/api/docs/generate-complete` | `5` / hour / IP | Analyze public repo, generate docs (or reuse commit cache) & scripts, save to session |
+| `POST` | `/api/docs/generate-scripts` | `15` / hour / IP | Generate Bash, PowerShell, and conditional Docker Compose scripts only |
+| `POST` | `/api/repos/analyze` | `15` / hour / IP | Analyze public repo metadata, file count, and tech stack; save to session |
+| `GET` | `/api/repos/list` | — | List repositories analyzed in the caller's current session |
+| `GET` | `/api/docs/repo/{owner}/{repo}` | — | Retrieve saved documentation and regenerated scripts for the caller's session |
+| `GET` | `/health` | — | Health check (`{"status": "healthy"}`) |
+| `GET` | `/docs` | — | Interactive OpenAPI / Swagger UI |
 
----
+`/api/docs/test` and `/api/repos/test` are debug-only endpoints and return `404` when `DEBUG=False`.
 
-##  Project Structure
+</details>
+
+<details>
+<summary>Environment Variables (placeholders only)</summary>
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `DATABASE_URL` | Production | `sqlite:///./devonboard.db` | PostgreSQL connection string (`POSTGRES_URL` also accepted; `postgres://` normalized) |
+| `SECRET_KEY` | Production | `dev-secret-key-change-in-production` | Secret key for HMAC session cookie signing and rate-limit IP hashing |
+| `GITHUB_TOKEN` | Recommended | `""` | GitHub PAT (5,000 req/hr authenticated vs. 60 req/hr unauthenticated) |
+| `OPENROUTER_API_KEY` | Yes | `""` | OpenRouter API key for documentation generation |
+| `OPENROUTER_MODEL` | No | `openrouter/free` | OpenRouter model identifier |
+| `DEBUG` | No | `False` | Enables debug-only `/test` routes and local CORS origins when `True` |
+| `CORS_ORIGINS` | No | `""` | Comma-separated allowed origins if frontend and backend are hosted separately |
+| `RATE_LIMIT_GENERATE_MAX` | No | `5` | Max `/generate-complete` requests per IP per window |
+| `RATE_LIMIT_ANALYZE_MAX` | No | `15` | Max `/analyze` and `/generate-scripts` requests per IP per window |
+| `RATE_LIMIT_WINDOW_SECONDS` | No | `3600` | Fixed rate-limit window duration in seconds |
+| `VITE_API_URL` | No | `""` | Optional frontend API base URL override (leave unset for same-origin `/api`) |
+
+</details>
+
+<details>
+<summary>Project Structure</summary>
 
 ```text
-DevOnboard/
+devonboard/
+├── vercel.json                      # Vercel Services routing & FastAPI maxDuration
+├── .vercelignore
+├── DEMO.md
+├── screenshots/
 ├── backend/
-│   ├── app/
-│   │   ├── api/
-│   │   │   ├── docs.py          # Documentation endpoints
-│   │   │   └── repos.py         # Repository endpoints
-│   │   ├── models/
-│   │   │   ├── repository.py
-│   │   │   └── documentation.py
-│   │   ├── services/
-│   │   │   ├── ai_service.py
-│   │   │   ├── github_service.py
-│   │   │   └── script_generator.py
-│   │   ├── main.py
-│   │   ├── config.py
-│   │   └── database.py
+│   ├── .python-version              # Python 3.12 runtime for Vercel
+│   ├── .env.example
 │   ├── requirements.txt
-│   └── .env.example
+│   ├── requirements-dev.txt
+│   ├── tests/
+│   │   └── test_regression.py       # Regression test suite
+│   └── app/
+│       ├── main.py                  # FastAPI entrypoint & lifespan DB init
+│       ├── config.py                # Pydantic settings & DB URL normalization
+│       ├── database.py              # SQLAlchemy engine & session management
+│       ├── security.py              # Signed session cookies & DB rate limiting
+│       ├── api/
+│       │   ├── docs.py              # Doc generation, cache & badge injection
+│       │   └── repos.py             # Repo analysis & session repo history
+│       ├── models/
+│       │   ├── repository.py
+│       │   ├── documentation.py
+│       │   ├── doc_cache.py
+│       │   ├── rate_limit.py
+│       │   └── user.py
+│       └── services/
+│           ├── github_service.py    # Parallelized GitHub API & secret filtering
+│           ├── ai_service.py        # OpenRouter client, prompts & validation
+│           └── script_generator.py  # Bash, PowerShell & Docker Compose templates
 └── frontend/
-    ├── src/
-    │   ├── pages/
-    │   │   ├── Home.jsx
-    │   │   ├── Results.jsx
-    │   │   └── Dashboard.jsx
-    │   ├── components/
-    │   │   └── Navbar.jsx
-    │   └── services/
-    │       └── api.js
-    └── package.json
-
----
-
-##  Business Impact
-
-<div align="center">
-
-### Before DevOnboard
-
- Read scattered documentation  
- Fix setup issues manually  
- Depend on senior developers for guidance  
- 2–4 weeks before meaningful contributions
-
-
-
-### After DevOnboard
-
- Paste GitHub Repository URL  
- AI analyzes codebase automatically  
- Generate README, Setup Guide & Architecture Docs  
- Productive in 1–3 days
-
-</div>
-
-| KPI | Estimated Impact |
-|------|------:|
-| Onboarding Time Reduced | 70–85% |
-| Time Saved Per Developer | 8–12 Working Days |
-| Documentation Generation Time | < 60 Seconds |
-| Cost Per Documentation Run | < ₹2 |
-| Platforms Supported | Windows, Linux, macOS |
-| Documentation Generated | README, Setup Guide, Architecture Docs |
-
-### Estimated Savings
-
-```text
-Average Fresher/Junior Developer Cost     ₹4–8 LPA
-Average Cost Per Working Day              ₹1,500–₹3,000
-
-Time Saved Per New Developer              8–12 Days
-Estimated Savings Per Hire                ₹12,000–₹36,000
-
-Documentation Generation Time             < 60 Seconds
-Estimated AI Cost Per Repository           < ₹2
+    ├── index.html
+    ├── package.json
+    ├── vite.config.js               # Local /api dev proxy
+    └── src/
+        ├── App.jsx
+        ├── index.css                # Tailwind & Markdown readability styles
+        ├── components/Navbar.jsx
+        ├── pages/
+        │   ├── Home.jsx
+        │   ├── Results.jsx
+        │   └── Dashboard.jsx
+        ├── services/api.js
+        └── utils/zip.js             # Client-side ZIP archive builder
 ```
 
-### Why It Matters
-
-Every new developer spends days understanding the project structure,
-setting up dependencies, reading incomplete documentation, and seeking
-Help from senior engineers.
-
-DevOnboard converts a GitHub repository into a complete onboarding package
-within seconds, helping teams reduce onboarding overhead and enabling
-Developers to contribute faster.
+</details>
 
 ---
 
-## Roadmap
-
-- [x] GitHub API integration
-- [x] AI documentation generation
-- [x] Multi-platform setup scripts
-- [x] React frontend with dark theme
-- [x] Database persistence
-- [ ] User authentication
-- [ ] Team collaboration features
-- [ ] VS Code extension
-- [ ] AI code navigator (RAG-based Q&A)
-- [ ] Analytics dashboard
-
----
-
-## Contributing
+## Testing & Deployment
 
 ```bash
-# Fork → Clone → Branch → Code → PR
+# Backend regression suite (uses SQLite + mocked GitHub/OpenRouter clients)
+cd backend
+./venv/bin/python -m pytest tests/test_regression.py -v
 
-git checkout -b feature/your-feature
-git commit -m "feat: add your feature"
-git push origin feature/your-feature
-# Open Pull Request
+# Frontend lint & production bundle
+cd ../frontend
+npm run lint
+npm run build
 ```
 
-Please read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting PRs.
+- **Vercel Services ([vercel.json](vercel.json)):** Configures `frontend` (`framework: "vite"`, `outputDirectory: "dist"`) and `backend` (`framework: "fastapi"`, `entrypoint: "app.main:app"`, `maxDuration: 300` under Fluid Compute) with [backend/.python-version](backend/.python-version) set to `3.12`.
+- **Neon PostgreSQL:** The production Neon database is connected manually by setting `DATABASE_URL` in the Vercel project's Environment Variables alongside `SECRET_KEY`, `GITHUB_TOKEN`, `OPENROUTER_API_KEY`, and `DEBUG=False`. SQLAlchemy creates tables automatically on startup via FastAPI's `lifespan` hook.
 
 ---
 
-## License
+## Benchmark Observations (`pallets/flask`)
 
-MIT License — see [LICENSE](LICENSE) for details.
+The timings below are **individual local benchmark observations** recorded against `https://github.com/pallets/flask` from a local workstation connected to Neon PostgreSQL, GitHub API, and OpenRouter (`openrouter/free`). They are single-run observations rather than universal averages or latency guarantees (upstream `openrouter/free` response times vary with model routing and queue load):
+
+| Metric | Observed Measurement | Context |
+|---|---:|---|
+| GitHub analysis (before optimization) | `6.63s` | Sequential REST calls including secondary example manifests |
+| GitHub analysis (after optimization) | `2.97s` | Concurrent metadata + manifest reads via `ThreadPoolExecutor` |
+| Cold generation (cache miss) | `16.59s` | Full pass (`github_ms: 2971.2`, `ai_ms: 11616.5`, `db_ms: 1386.8`) |
+| Cached retrieval (cache hit) | `3.56s–4.27s` | Reuses `doc_cache` (`ai_ms: 0.0`) after GitHub validation & DB session write |
+| Backend regression suite | `12 passed` | `pytest tests/test_regression.py` (SQLite + mocked external APIs) |
 
 ---
 
-<div align="center">
+## Limitations & Future Improvements
 
-**Built by [Pratyush Singh](https://github.com/pratyushsingh9870-arch)**
-
-*If DevOnboard saved you time, consider giving it a ⭐*
-
-</div>
+- **Free-Tier AI Variance:** `openrouter/free` dynamically routes across free community models, so cold generation time (~15–60s) and occasional rate limits depend on upstream availability.
+- **Public Repositories Only:** Private repositories are blocked intentionally so the public demo cannot expose private code via the host token.
+- **Manifest-Level Context:** Analysis inspects repository structure, README, and primary dependency manifests rather than full-repository AST indexing or RAG-based Q&A.
+- **Session-Scoped History:** History uses a 30-day signed `HttpOnly` cookie rather than user accounts (`backend/app/api/auth.py` is currently an empty placeholder).
+- **Future Work:** Streaming generation progress over SSE, broader multi-language manifest support, optional user accounts, and Alembic migrations.

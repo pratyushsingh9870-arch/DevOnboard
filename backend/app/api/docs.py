@@ -1,32 +1,67 @@
-from fastapi import APIRouter, HTTPException, Depends
+from datetime import datetime, timezone
+import logging
+import re
+import time
+from typing import Dict, Optional
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, Field
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
-from typing import Optional, Dict
 
-from ..services.ai_service import AIService
-from ..services.github_service import GitHubService
-from ..services.script_generator import ScriptGenerator
+from ..config import get_settings
 from ..database import get_db
-from ..models.repository import Repository
+from ..models.doc_cache import DocCache
 from ..models.documentation import Documentation
+from ..models.repository import Repository
+from ..security import (
+    get_or_create_session,
+    get_verified_session_id,
+    rate_limit_analyze,
+    rate_limit_generate,
+)
+from ..services.ai_service import (
+    AIConfigurationError,
+    AIRateLimitError,
+    AIService,
+    AIServiceError,
+    AITimeoutError,
+)
+from ..services.github_service import (
+    GitHubRateLimitError,
+    GitHubService,
+    GitHubServiceError,
+    InvalidRepoURLError,
+    RepoNotFoundOrPrivateError,
+)
+from ..services.script_generator import ScriptGenerator
 
+logger = logging.getLogger(__name__)
+
+GENERATION_VERSION = "v2"
 
 router = APIRouter(
     prefix="/api/docs",
-    tags=["documentation"]
+    tags=["documentation"],
 )
 
 ai_service = AIService()
 github_service = GitHubService()
 script_generator = ScriptGenerator()
 
+_EXTERNAL_BADGE_LINK_RE = re.compile(
+    r"\[!\[[^\]]*\]\(https?://[^)]+\)\]\([^)]+\)",
+    re.IGNORECASE,
+)
+_EXTERNAL_BADGE_IMG_RE = re.compile(
+    r"!\[[^\]]*\]\(https?://(?:img\.shields\.io|badge\.fury\.io|codecov\.io|github\.com/[^)]+/workflows)[^)]*\)",
+    re.IGNORECASE,
+)
 
-# ============================================================
-# REQUEST / RESPONSE MODELS
-# ============================================================
 
 class GenerateDocsRequest(BaseModel):
-    repo_url: str
+    repo_url: str = Field(..., min_length=1, max_length=300)
 
 
 class ScriptResponse(BaseModel):
@@ -42,992 +77,534 @@ class CompleteOnboardingResponse(BaseModel):
     documentation: Optional[Dict] = None
     scripts: Optional[Dict] = None
     repository: Optional[Dict] = None
+    cached: bool = False
+    generation_time_seconds: Optional[float] = None
+    timings: Optional[Dict] = None
     error: Optional[str] = None
 
 
-# ============================================================
-# HELPER: INJECT REAL REPOSITORY STATS
-# ============================================================
-
-def inject_repo_stats(
-    readme: str,
-    repo_context: dict
-) -> str:
+def _encode_shields_segment(text: str) -> str:
     """
-    Inject real repository statistics into the generated README.
-
-    Statistics come directly from GitHub repository data.
+    Encode a text segment per shields.io static badge specification:
+    - `-` -> `--`
+    - `_` -> `__`
+    - space -> `_`
+    - URL-encode remaining special characters safely.
     """
+    cleaned = str(text).strip()
+    cleaned = cleaned.replace("-", "--").replace("_", "__").replace(" ", "_")
+    return quote(cleaned, safe="_")
 
-    stars = repo_context.get("stars", 0)
-    forks = repo_context.get("forks", 0)
+
+def _build_shields_badge(alt: str, label: str, message: str, color: str) -> str:
+    encoded_label = _encode_shields_segment(label)
+    encoded_message = _encode_shields_segment(message)
+    return (
+        f"![{alt}](https://img.shields.io/badge/"
+        f"{encoded_label}-{encoded_message}-{color}?style=flat-square)"
+    )
+
+
+def strip_unverified_badges(readme: str) -> str:
+    """Remove any AI-generated or external unverified badge URLs from README."""
+    cleaned = _EXTERNAL_BADGE_LINK_RE.sub("", readme)
+    cleaned = _EXTERNAL_BADGE_IMG_RE.sub("", cleaned)
+    # Collapse excessive blank lines left after badge removal
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def inject_repo_stats(readme: str, repo_context: dict) -> str:
+    """Inject verified shields.io badges and repository statistics into README."""
+    readme = strip_unverified_badges(readme)
+
+    stars = repo_context.get("stars")
+    forks = repo_context.get("forks")
     watchers = repo_context.get("watchers", 0)
     contributors = repo_context.get("contributors", 1)
+    license_spdx = (repo_context.get("license_spdx") or "").strip()
+    license_name = (repo_context.get("license") or "").strip()
+    updated = repo_context.get("last_updated") or "N/A"
+    primary_language = (repo_context.get("primary_language") or "").strip()
 
-    license_name = repo_context.get(
-        "license",
-        "MIT"
-    )
+    badge_items = []
+    if isinstance(stars, int):
+        badge_items.append(_build_shields_badge("Stars", "stars", f"{stars:,}", "yellow"))
+    if isinstance(forks, int):
+        badge_items.append(_build_shields_badge("Forks", "forks", f"{forks:,}", "blue"))
+    if primary_language and primary_language.lower() != "unknown":
+        badge_items.append(_build_shields_badge("Language", "language", primary_language, "green"))
 
-    updated = repo_context.get(
-        "last_updated",
-        ""
-    )
+    badge_license = license_spdx or license_name
+    if badge_license and badge_license.lower() not in ("not specified", "none", "noassertion"):
+        badge_items.append(_build_shields_badge("License", "license", badge_license, "orange"))
 
-    primary_language = repo_context.get(
-        "primary_language",
-        "Unknown"
-    )
-
-    # --------------------------------------------------------
-    # Build badges
-    # --------------------------------------------------------
-
-    badges = (
-        f"![Stars](https://img.shields.io/badge/"
-        f"stars-{stars:,}-yellow?style=flat-square) "
-
-        f"![Forks](https://img.shields.io/badge/"
-        f"forks-{forks:,}-blue?style=flat-square) "
-
-        f"![Language](https://img.shields.io/badge/"
-        f"language-{primary_language}-green?style=flat-square) "
-
-        f"![License](https://img.shields.io/badge/"
-        f"license-{license_name.replace(' ', '_')}-orange?style=flat-square)"
-    )
-
-    # --------------------------------------------------------
-    # Build statistics table
-    # --------------------------------------------------------
+    badges = " ".join(badge_items)
 
     stats_table = (
         "\n## Repository Stats\n\n"
         "| Metric | Value |\n"
         "|--------|-------|\n"
-        f"| Stars | {stars:,} |\n"
-        f"| Forks | {forks:,} |\n"
+        f"| Stars | {stars if isinstance(stars, int) else 0:,} |\n"
+        f"| Forks | {forks if isinstance(forks, int) else 0:,} |\n"
         f"| Watchers | {watchers:,} |\n"
         f"| Contributors | {contributors} |\n"
-        f"| License | {license_name} |\n"
+        f"| License | {license_name or 'Not specified'} |\n"
         f"| Last Updated | {updated} |\n\n"
     )
 
-    # --------------------------------------------------------
-    # Inject badges after first H1
-    # --------------------------------------------------------
-
-    if "img.shields.io" not in readme:
-
+    if badges:
         lines = readme.split("\n")
-
+        inserted = False
         for i, line in enumerate(lines):
-
             if line.startswith("# "):
-
-                lines.insert(
-                    i + 1,
-                    "\n" + badges + "\n"
-                )
-
+                lines.insert(i + 1, "\n" + badges + "\n")
+                inserted = True
                 break
-
+        if not inserted:
+            lines.insert(0, badges + "\n")
         readme = "\n".join(lines)
 
-    # --------------------------------------------------------
-    # Inject repository statistics
-    # --------------------------------------------------------
-
     if "Repository Stats" not in readme:
-
-        if "## 🤝 Contributing" in readme:
-
-            readme = readme.replace(
-                "## 🤝 Contributing",
-                stats_table + "## 🤝 Contributing"
-            )
-
-        elif "##  Contributing" in readme:
-
-            readme = readme.replace(
-                "##  Contributing",
-                stats_table + "##  Contributing"
-            )
-
-        elif "## Contributing" in readme:
-
-            readme = readme.replace(
-                "## Contributing",
-                stats_table + "## Contributing"
-            )
-
+        for heading in ("## 🤝 Contributing", "## Contributing"):
+            if heading in readme:
+                readme = readme.replace(heading, stats_table + heading, 1)
+                break
         else:
-
             readme += "\n" + stats_table
 
     return readme
 
 
-# ============================================================
-# HELPER: DETECT DOCKER EVIDENCE
-# ============================================================
-
-def has_docker_evidence(
-    repo_context: dict
-) -> bool:
-    """
-    Determine whether the repository contains actual Docker
-    configuration files.
-
-    Docker Compose should NOT be generated merely because the
-    project uses JavaScript, Python, or another language.
-    """
-
-    all_files = repo_context.get(
-        "all_files",
-        []
-    )
-
+def has_docker_evidence(repo_context: dict) -> bool:
+    """Determine whether the repository contains Docker configuration files."""
+    if repo_context.get("has_docker"):
+        return True
     docker_files = {
         "dockerfile",
         "docker-compose.yml",
         "docker-compose.yaml",
         "compose.yml",
-        "compose.yaml"
+        "compose.yaml",
     }
-
-    for file in all_files:
-
-        filename = str(file).strip().lower()
-
-        # Handle paths such as:
-        # backend/Dockerfile
-        # docker/Dockerfile
-        # deployment/docker-compose.yml
-
-        basename = filename.split("/")[-1]
-
+    for file in repo_context.get("all_files", []):
+        basename = str(file).strip().lower().split("/")[-1]
         if basename in docker_files:
             return True
-
     return False
 
 
-# ============================================================
-# TEST AI CONNECTION
-# ============================================================
+def _raise_for_upstream_error(exc: Exception) -> None:
+    """Map domain exceptions to clean HTTP responses without leaking internals."""
+    if isinstance(exc, InvalidRepoURLError):
+        raise HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, RepoNotFoundOrPrivateError):
+        raise HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, (GitHubRateLimitError, AIRateLimitError)):
+        raise HTTPException(status_code=429, detail=str(exc))
+    if isinstance(exc, AIConfigurationError):
+        raise HTTPException(status_code=503, detail=str(exc))
+    if isinstance(exc, AITimeoutError):
+        raise HTTPException(status_code=504, detail=str(exc))
+    if isinstance(exc, (GitHubServiceError, AIServiceError)):
+        raise HTTPException(status_code=502, detail=str(exc))
+    logger.exception("Unhandled error in docs endpoint")
+    raise HTTPException(status_code=500, detail="An unexpected server error occurred.")
+
 
 @router.get("/test")
-async def test_ai():
-
+def test_ai():
+    """Debug-only AI connectivity check (disabled in production)."""
+    if not get_settings().debug:
+        raise HTTPException(status_code=404, detail="Not found")
     try:
-
         if ai_service.test_connection():
-
             return {
                 "status": "success",
                 "message": "OpenRouter AI connected successfully",
-                "model": ai_service.model
+                "model": ai_service.model,
             }
+        return {"status": "error", "message": "Could not connect to OpenRouter AI"}
+    except Exception as exc:
+        return {"status": "error", "message": str(exc)}
 
-        return {
-            "status": "error",
-            "message": "Could not connect to OpenRouter AI"
-        }
-
-    except Exception as e:
-
-        return {
-            "status": "error",
-            "message": str(e)
-        }
-
-
-# ============================================================
-# GENERATE COMPLETE ONBOARDING
-# ============================================================
 
 @router.post(
     "/generate-complete",
-    response_model=CompleteOnboardingResponse
+    response_model=CompleteOnboardingResponse,
+    dependencies=[Depends(rate_limit_generate)],
 )
-async def generate_complete_onboarding(
-    request: GenerateDocsRequest,
-    db: Session = Depends(get_db)
+def generate_complete_onboarding(
+    payload: GenerateDocsRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
 ):
-
+    """Analyze a public GitHub repository and generate complete onboarding docs and scripts."""
+    req_start = time.perf_counter()
     try:
+        session_id = get_or_create_session(request, response)
 
-        print("=" * 60)
-        print(
-            f"Generating onboarding for: "
-            f"{request.repo_url}"
+        gh_start = time.perf_counter()
+        analysis = github_service.analyze_repository_full(payload.repo_url)
+        github_ms = round((time.perf_counter() - gh_start) * 1000, 1)
+
+        repo_info = analysis["repo_info"]
+        tech_stack = analysis["tech_stack"]
+        repo_context = analysis["repo_context"]
+        file_count = analysis["file_count"]
+        commit_sha = analysis.get("commit_sha") or ""
+        docker_detected = has_docker_evidence(repo_context)
+
+        cache_key = (
+            f"{repo_info['full_name'].lower()}@{commit_sha}@{GENERATION_VERSION}"
+            if commit_sha
+            else ""
         )
-        print("=" * 60)
 
-        # ====================================================
-        # STEP 1: GET BASIC REPOSITORY INFORMATION
-        # ====================================================
+        cached = False
+        readme = ""
+        setup_guide = ""
+        architecture = ""
+        ai_ms = 0.0
 
-        print(
-            "\n[1/7] Fetching repository information..."
-        )
-
-        repo_info = github_service.get_repository(
-            request.repo_url
-        )
-
-        if not repo_info:
-
-            return CompleteOnboardingResponse(
-                success=False,
-                error=(
-                    "Could not fetch repository. "
-                    "Please check the GitHub URL and token."
+        # Check public commit-SHA cache before invoking OpenRouter
+        if cache_key:
+            try:
+                cached_entry = (
+                    db.query(DocCache)
+                    .filter(DocCache.cache_key == cache_key)
+                    .first()
                 )
-            )
+                if (
+                    cached_entry
+                    and cached_entry.readme
+                    and cached_entry.setup_guide
+                    and cached_entry.architecture
+                ):
+                    cached = True
+                    readme = cached_entry.readme
+                    setup_guide = cached_entry.setup_guide
+                    architecture = cached_entry.architecture
+            except SQLAlchemyError as cache_err:
+                logger.warning("DocCache lookup failed (continuing): %s", cache_err)
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
 
-        # ----------------------------------------------------
-        # Validate required fields
-        # ----------------------------------------------------
+        if not cached:
+            ai_start = time.perf_counter()
+            all_docs = ai_service.generate_all_docs(repo_context)
+            ai_ms = round((time.perf_counter() - ai_start) * 1000, 1)
 
-        required_repo_fields = [
-            "name",
-            "full_name",
-            "url",
-            "description",
-            "primary_language",
-            "languages",
-            "stars",
-            "forks"
-        ]
+            readme = (all_docs.get("readme") or "").strip()
+            setup_guide = (all_docs.get("setup_guide") or "").strip()
+            architecture = (all_docs.get("architecture") or "").strip()
 
-        missing_fields = [
-            field
-            for field in required_repo_fields
-            if field not in repo_info
-        ]
-
-        if missing_fields:
-
-            return CompleteOnboardingResponse(
-                success=False,
-                error=(
-                    "Repository information is incomplete. "
-                    f"Missing fields: {missing_fields}"
+            if not readme or not setup_guide or not architecture:
+                raise AIServiceError(
+                    "Generated documentation was incomplete. Please try again."
                 )
-            )
 
-        print(
-            f"Repository found: "
-            f"{repo_info['name']}"
-        )
+            readme = inject_repo_stats(readme, repo_context)
 
-        print(
-            f"Full name: "
-            f"{repo_info['full_name']}"
-        )
-
-        print(
-            f"Languages: "
-            f"{repo_info['languages']}"
-        )
-
-        print(
-            f"Stars: "
-            f"{repo_info['stars']}"
-        )
-
-        print(
-            f"Forks: "
-            f"{repo_info['forks']}"
-        )
-
-        # ====================================================
-        # STEP 2: BUILD DETAILED REPOSITORY CONTEXT
-        # ====================================================
-
-        print(
-            "\n[2/7] Building repository context..."
-        )
-
-        repo_context = github_service.get_repository_context(
-            request.repo_url
-        )
-
-        if not repo_context:
-
-            return CompleteOnboardingResponse(
-                success=False,
-                error=(
-                    "Could not build repository context. "
-                    "GitHub file information could not be read."
-                )
-            )
-
-        print(
-            f"Context fields received: "
-            f"{list(repo_context.keys())}"
-        )
-
-        # ----------------------------------------------------
-        # Fill missing basic fields from repo_info
-        # ----------------------------------------------------
-
-        repo_context.setdefault(
-            "name",
-            repo_info["name"]
-        )
-
-        repo_context.setdefault(
-            "full_name",
-            repo_info["full_name"]
-        )
-
-        repo_context.setdefault(
-            "url",
-            repo_info["url"]
-        )
-
-        repo_context.setdefault(
-            "description",
-            repo_info["description"]
-        )
-
-        repo_context.setdefault(
-            "primary_language",
-            repo_info["primary_language"]
-        )
-
-        repo_context.setdefault(
-            "languages",
-            repo_info["languages"]
-        )
-
-        repo_context.setdefault(
-            "stars",
-            repo_info["stars"]
-        )
-
-        repo_context.setdefault(
-            "forks",
-            repo_info["forks"]
-        )
-
-        repo_context.setdefault(
-            "all_files",
-            []
-        )
-
-        print(
-            f"Final context repository: "
-            f"{repo_context.get('name')}"
-        )
-
-        # ====================================================
-        # STEP 3: DETECT TECHNOLOGY STACK
-        # ====================================================
-
-        print(
-            "\n[3/7] Detecting technology stack..."
-        )
-
-        tech_stack = github_service.detect_tech_stack(
-            request.repo_url
-        )
-
-        if not tech_stack:
-
-            tech_stack = {
-                "languages": repo_info.get(
-                    "languages",
-                    []
-                ),
-                "frameworks": [],
-                "databases": [],
-                "tools": []
-            }
-
-        tech_stack.setdefault(
-            "languages",
-            []
-        )
-
-        tech_stack.setdefault(
-            "frameworks",
-            []
-        )
-
-        tech_stack.setdefault(
-            "databases",
-            []
-        )
-
-        tech_stack.setdefault(
-            "tools",
-            []
-        )
-
-        print(
-            f"Languages: "
-            f"{repo_context.get('languages', [])}"
-        )
-
-        print(
-            f"Frameworks: "
-            f"{tech_stack.get('frameworks', [])}"
-        )
-
-        print(
-            f"Databases: "
-            f"{tech_stack.get('databases', [])}"
-        )
-
-        # ----------------------------------------------------
-        # Detect Docker evidence
-        # ----------------------------------------------------
-
-        docker_detected = has_docker_evidence(
-            repo_context
-        )
-
-        print(
-            f"Docker evidence detected: "
-            f"{docker_detected}"
-        )
-
-        # ====================================================
-        # STEP 4: GENERATE AI DOCUMENTATION
-        # ====================================================
-
-        print(
-            "\n[4/7] Generating documentation with AI..."
-        )
-
-        all_docs = ai_service.generate_all_docs(
-            repo_context
-        )
-
-        if not all_docs:
-
-            return CompleteOnboardingResponse(
-                success=False,
-                error=(
-                    "AI documentation generation "
-                    "returned no result."
-                )
-            )
-
-        readme = all_docs.get(
-            "readme",
-            ""
-        )
-
-        setup_guide = all_docs.get(
-            "setup_guide",
-            ""
-        )
-
-        architecture = all_docs.get(
-            "architecture",
-            ""
-        )
-
-        print(
-            f"README generated: "
-            f"{bool(readme)}"
-        )
-
-        print(
-            f"Setup guide generated: "
-            f"{bool(setup_guide)}"
-        )
-
-        print(
-            f"Architecture generated: "
-            f"{bool(architecture)}"
-        )
-
-        # ====================================================
-        # STEP 5: INJECT REAL GITHUB STATS
-        # ====================================================
-
-        print(
-            "\n[5/7] Injecting real repository statistics..."
-        )
-
-        if readme:
-
-            readme = inject_repo_stats(
-                readme,
-                repo_context
-            )
-
-        # ====================================================
-        # STEP 6: GENERATE PLATFORM SCRIPTS
-        # ====================================================
-
-        print(
-            "\n[6/7] Generating setup scripts..."
-        )
-
-        # ----------------------------------------------------
-        # Bash
-        # ----------------------------------------------------
-
-        bash_script = (
-            script_generator.generate_bash_script(
-                repo_name=repo_info["name"],
-                languages=repo_info["languages"],
-                frameworks=tech_stack.get(
-                    "frameworks",
-                    []
-                ),
-                dependencies_file=(
-                    "package.json"
-                    if repo_context.get("package_json")
-                    else (
-                        "requirements.txt"
-                        if repo_context.get("requirements")
-                        else ""
+            # Store in public commit-SHA cache
+            if cache_key:
+                try:
+                    existing_cache = (
+                        db.query(DocCache)
+                        .filter(DocCache.cache_key == cache_key)
+                        .first()
                     )
-                )
-            )
+                    if not existing_cache:
+                        db.add(
+                            DocCache(
+                                cache_key=cache_key,
+                                full_name=repo_info["full_name"],
+                                commit_sha=commit_sha,
+                                generation_version=GENERATION_VERSION,
+                                readme=readme,
+                                setup_guide=setup_guide,
+                                architecture=architecture,
+                                detected_stack=tech_stack,
+                                file_count=file_count,
+                            )
+                        )
+                        db.commit()
+                except SQLAlchemyError as cache_save_err:
+                    logger.warning("DocCache save failed (continuing): %s", cache_save_err)
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+
+        dependencies_files = repo_context.get("dependencies_files") or []
+        bash_script = script_generator.generate_bash_script(
+            repo_name=repo_info["name"],
+            languages=repo_info["languages"],
+            frameworks=tech_stack.get("frameworks", []),
+            dependencies_files=dependencies_files,
         )
-
-        # ----------------------------------------------------
-        # PowerShell
-        # ----------------------------------------------------
-
-        powershell_script = (
-            script_generator.generate_powershell_script(
-                repo_name=repo_info["name"],
-                languages=repo_info["languages"],
-                frameworks=tech_stack.get(
-                    "frameworks",
-                    []
-                ),
-                dependencies_file=(
-                    "package.json"
-                    if repo_context.get("package_json")
-                    else (
-                        "requirements.txt"
-                        if repo_context.get("requirements")
-                        else ""
-                    )
-                )
-            )
+        powershell_script = script_generator.generate_powershell_script(
+            repo_name=repo_info["name"],
+            languages=repo_info["languages"],
+            frameworks=tech_stack.get("frameworks", []),
+            dependencies_files=dependencies_files,
         )
-
-        # ----------------------------------------------------
-        # Docker Compose
-        #
-        # ONLY generate when Docker evidence exists.
-        # ----------------------------------------------------
 
         docker_compose = None
-
         if docker_detected:
-
-            docker_compose = (
-                script_generator.generate_docker_compose(
-                    repo_name=repo_info["name"],
-                    languages=repo_info["languages"],
-                    frameworks=tech_stack.get(
-                        "frameworks",
-                        []
-                    ),
-                    has_database=(
-                        len(
-                            tech_stack.get(
-                                "databases",
-                                []
-                            )
-                        ) > 0
-                    )
-                )
+            databases = tech_stack.get("databases", [])
+            docker_compose = script_generator.generate_docker_compose(
+                repo_name=repo_info["name"],
+                languages=repo_info["languages"],
+                frameworks=tech_stack.get("frameworks", []),
+                has_database=len(databases) > 0,
+                databases=databases,
             )
 
-            print(
-                "Docker Compose generated."
-            )
-
-        else:
-
-            print(
-                "Docker Compose skipped: "
-                "no Docker evidence found."
-            )
-
-        print(
-            "Scripts generated successfully."
-        )
-
-        # ====================================================
-        # STEP 7: SAVE TO DATABASE
-        # ====================================================
-
-        print(
-            "\n[7/7] Saving results to database..."
-        )
-
+        # Persist scoped strictly to caller session
+        db_start = time.perf_counter()
         try:
-
+            now = datetime.now(timezone.utc)
             repo_db = (
                 db.query(Repository)
                 .filter(
-                    Repository.full_name
-                    == repo_info["full_name"]
+                    Repository.session_id == session_id,
+                    Repository.full_name == repo_info["full_name"],
                 )
                 .first()
             )
-
-            # ------------------------------------------------
-            # Create repository record
-            # ------------------------------------------------
-
+            stack_payload = {
+                **tech_stack,
+                "dependencies_files": dependencies_files,
+                "has_docker": docker_detected,
+            }
             if not repo_db:
-
                 repo_db = Repository(
+                    session_id=session_id,
                     name=repo_info["name"],
                     full_name=repo_info["full_name"],
                     github_url=repo_info["url"],
                     description=repo_info["description"],
-                    primary_language=(
-                        repo_info["primary_language"]
-                    ),
+                    primary_language=repo_info["primary_language"],
                     languages=repo_info["languages"],
-                    detected_stack=tech_stack,
+                    detected_stack=stack_payload,
                     stars=repo_info["stars"],
                     forks=repo_info["forks"],
-                    file_count=len(
-                        repo_context.get(
-                            "all_files",
-                            []
-                        )
-                    )
+                    file_count=file_count,
+                    last_analyzed=now,
                 )
-
                 db.add(repo_db)
-
                 db.commit()
-
                 db.refresh(repo_db)
-
-            # ------------------------------------------------
-            # Save generated documentation
-            # ------------------------------------------------
+            else:
+                repo_db.description = repo_info["description"]
+                repo_db.primary_language = repo_info["primary_language"]
+                repo_db.languages = repo_info["languages"]
+                repo_db.detected_stack = stack_payload
+                repo_db.stars = repo_info["stars"]
+                repo_db.forks = repo_info["forks"]
+                repo_db.file_count = file_count
+                repo_db.last_analyzed = now
+                db.commit()
 
             documents = [
                 ("readme", readme),
                 ("setup", setup_guide),
-                ("architecture", architecture)
+                ("architecture", architecture),
             ]
-
             for doc_type, content in documents:
-
-                if content:
-
-                    db.query(
-                        Documentation
-                    ).filter(
-                        Documentation.repo_id
-                        == repo_db.id,
-                        Documentation.doc_type
-                        == doc_type
-                    ).delete()
-
-                    db.add(
-                        Documentation(
-                            repo_id=repo_db.id,
-                            doc_type=doc_type,
-                            content=content
-                        )
+                db.query(Documentation).filter(
+                    Documentation.repo_id == repo_db.id,
+                    Documentation.doc_type == doc_type,
+                ).delete()
+                db.add(
+                    Documentation(
+                        repo_id=repo_db.id,
+                        doc_type=doc_type,
+                        content=content,
                     )
-
+                )
             db.commit()
-
-            print(
-                "Documentation saved to database."
-            )
-
-        except Exception as db_error:
-
-            # Database failure should not prevent the user
-            # from receiving generated documentation.
-
-            print(
-                f"DB save failed "
-                f"(continuing): {db_error}"
-            )
-
-        # ====================================================
-        # RETURN COMPLETE RESPONSE
-        # ====================================================
-
-        print(
-            "\nGeneration completed successfully."
-        )
+        except SQLAlchemyError as db_error:
+            logger.warning("Database persistence failed (continuing): %s", db_error)
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        db_ms = round((time.perf_counter() - db_start) * 1000, 1)
+        total_ms = round((time.perf_counter() - req_start) * 1000, 1)
 
         return CompleteOnboardingResponse(
-
             success=True,
-
             documentation={
                 "readme": readme,
                 "setup_guide": setup_guide,
-                "architecture": architecture
+                "architecture": architecture,
             },
-
             scripts={
                 "bash": bash_script,
                 "powershell": powershell_script,
-                "docker_compose": docker_compose
+                "docker_compose": docker_compose,
             },
-
             repository={
                 "name": repo_info["name"],
+                "full_name": repo_info["full_name"],
                 "languages": repo_info["languages"],
-                "frameworks": tech_stack.get(
-                    "frameworks",
-                    []
-                ),
-                "databases": tech_stack.get(
-                    "databases",
-                    []
-                ),
+                "frameworks": tech_stack.get("frameworks", []),
+                "databases": tech_stack.get("databases", []),
+                "tools": tech_stack.get("tools", []),
                 "stars": repo_info["stars"],
-                "file_count": len(
-                    repo_context.get(
-                        "all_files",
-                        []
-                    )
-                )
-            }
+                "file_count": file_count,
+            },
+            cached=cached,
+            generation_time_seconds=round(total_ms / 1000.0, 2),
+            timings={
+                "github_ms": github_ms,
+                "ai_ms": ai_ms,
+                "db_ms": db_ms,
+                "total_ms": total_ms,
+            },
         )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_for_upstream_error(exc)
 
-    except Exception as e:
-
-        print(
-            f"ERROR in generate_complete_onboarding: "
-            f"{e}"
-        )
-
-        raise HTTPException(
-            status_code=500,
-            detail=str(e)
-        )
-
-
-# ============================================================
-# GENERATE ONLY SCRIPTS
-# ============================================================
 
 @router.post(
     "/generate-scripts",
-    response_model=ScriptResponse
+    response_model=ScriptResponse,
+    dependencies=[Depends(rate_limit_analyze)],
 )
-async def generate_setup_scripts(
-    request: GenerateDocsRequest
-):
-
+def generate_setup_scripts(payload: GenerateDocsRequest):
+    """Generate setup scripts only for a public GitHub repository."""
     try:
+        analysis = github_service.analyze_repository_full(payload.repo_url)
+        repo_info = analysis["repo_info"]
+        tech_stack = analysis["tech_stack"]
+        repo_context = analysis["repo_context"]
+        docker_detected = has_docker_evidence(repo_context)
+        dependencies_files = repo_context.get("dependencies_files") or []
 
-        # ----------------------------------------------------
-        # Repository information
-        # ----------------------------------------------------
-
-        repo_info = github_service.get_repository(
-            request.repo_url
+        bash_script = script_generator.generate_bash_script(
+            repo_name=repo_info["name"],
+            languages=repo_info["languages"],
+            frameworks=tech_stack.get("frameworks", []),
+            dependencies_files=dependencies_files,
         )
-
-        if not repo_info:
-
-            return ScriptResponse(
-                success=False,
-                error="Could not fetch repository"
-            )
-
-        # ----------------------------------------------------
-        # Technology stack
-        # ----------------------------------------------------
-
-        tech_stack = github_service.detect_tech_stack(
-            request.repo_url
+        powershell_script = script_generator.generate_powershell_script(
+            repo_name=repo_info["name"],
+            languages=repo_info["languages"],
+            frameworks=tech_stack.get("frameworks", []),
+            dependencies_files=dependencies_files,
         )
-
-        if not tech_stack:
-
-            tech_stack = {
-                "languages": repo_info.get(
-                    "languages",
-                    []
-                ),
-                "frameworks": [],
-                "databases": [],
-                "tools": []
-            }
-
-        # ----------------------------------------------------
-        # Get detailed repository context
-        # ----------------------------------------------------
-
-        repo_context = (
-            github_service.get_repository_context(
-                request.repo_url
-            )
-        )
-
-        if not repo_context:
-
-            repo_context = {
-                "all_files": []
-            }
-
-        # ----------------------------------------------------
-        # Docker detection
-        # ----------------------------------------------------
-
-        docker_detected = has_docker_evidence(
-            repo_context
-        )
-
-        # ----------------------------------------------------
-        # Bash
-        # ----------------------------------------------------
-
-        bash_script = (
-            script_generator.generate_bash_script(
-                repo_name=repo_info["name"],
-                languages=repo_info["languages"],
-                frameworks=tech_stack.get(
-                    "frameworks",
-                    []
-                ),
-                dependencies_file=(
-                    "package.json"
-                    if repo_context.get("package_json")
-                    else (
-                        "requirements.txt"
-                        if repo_context.get("requirements")
-                        else ""
-                    )
-                )
-            )
-        )
-
-        # ----------------------------------------------------
-        # PowerShell
-        # ----------------------------------------------------
-
-        powershell_script = (
-            script_generator.generate_powershell_script(
-                repo_name=repo_info["name"],
-                languages=repo_info["languages"],
-                frameworks=tech_stack.get(
-                    "frameworks",
-                    []
-                ),
-                dependencies_file=(
-                    "package.json"
-                    if repo_context.get("package_json")
-                    else (
-                        "requirements.txt"
-                        if repo_context.get("requirements")
-                        else ""
-                    )
-                )
-            )
-        )
-
-        # ----------------------------------------------------
-        # Docker Compose
-        # ----------------------------------------------------
 
         docker_compose = None
-
         if docker_detected:
-
-            docker_compose = (
-                script_generator.generate_docker_compose(
-                    repo_name=repo_info["name"],
-                    languages=repo_info["languages"],
-                    frameworks=tech_stack.get(
-                        "frameworks",
-                        []
-                    ),
-                    has_database=(
-                        len(
-                            tech_stack.get(
-                                "databases",
-                                []
-                            )
-                        ) > 0
-                    )
-                )
+            databases = tech_stack.get("databases", [])
+            docker_compose = script_generator.generate_docker_compose(
+                repo_name=repo_info["name"],
+                languages=repo_info["languages"],
+                frameworks=tech_stack.get("frameworks", []),
+                has_database=len(databases) > 0,
+                databases=databases,
             )
 
         return ScriptResponse(
-
             success=True,
-
             bash_script=bash_script,
-
             powershell_script=powershell_script,
-
-            docker_compose=docker_compose
+            docker_compose=docker_compose,
         )
-
-    except Exception as e:
-
-        raise HTTPException(
-            status_code=500,
-            detail=str(e)
-        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_for_upstream_error(exc)
 
 
-# ============================================================
-# GET SAVED REPOSITORY DOCUMENTATION
-# ============================================================
-
-@router.get(
-    "/repo/{repo_full_name:path}"
-)
-async def get_repository_docs(
+@router.get("/repo/{repo_full_name:path}")
+def get_repository_docs(
     repo_full_name: str,
-    db: Session = Depends(get_db)
+    request: Request,
+    db: Session = Depends(get_db),
 ):
+    """Retrieve saved documentation belonging strictly to the caller's session."""
+    session_id = get_verified_session_id(request)
+    if not session_id:
+        raise HTTPException(status_code=404, detail="Repository not found")
 
     repo = (
         db.query(Repository)
         .filter(
-            Repository.full_name
-            == repo_full_name
+            Repository.session_id == session_id,
+            Repository.full_name == repo_full_name,
         )
         .first()
     )
-
     if not repo:
-
-        raise HTTPException(
-            status_code=404,
-            detail="Repository not found"
-        )
+        raise HTTPException(status_code=404, detail="Repository not found")
 
     docs = (
         db.query(Documentation)
-        .filter(
-            Documentation.repo_id
-            == repo.id
-        )
+        .filter(Documentation.repo_id == repo.id)
         .all()
+    )
+    doc_map = {doc.doc_type: doc.content for doc in docs}
+    detected = repo.detected_stack or {}
+    languages = repo.languages or []
+    frameworks = detected.get("frameworks", [])
+    databases = detected.get("databases", [])
+    tools = detected.get("tools", [])
+    dependencies_files = detected.get("dependencies_files", [])
+    has_docker = bool(detected.get("has_docker")) or ("Docker" in tools)
+
+    bash_script = script_generator.generate_bash_script(
+        repo_name=repo.name,
+        languages=languages,
+        frameworks=frameworks,
+        dependencies_files=dependencies_files,
+    )
+    powershell_script = script_generator.generate_powershell_script(
+        repo_name=repo.name,
+        languages=languages,
+        frameworks=frameworks,
+        dependencies_files=dependencies_files,
+    )
+    docker_compose = (
+        script_generator.generate_docker_compose(
+            repo_name=repo.name,
+            languages=languages,
+            frameworks=frameworks,
+            has_database=len(databases) > 0,
+            databases=databases,
+        )
+        if has_docker
+        else None
     )
 
     return {
-        "repository": repo.full_name,
-
+        "success": True,
+        "repository": {
+            "name": repo.name,
+            "full_name": repo.full_name,
+            "languages": languages,
+            "frameworks": frameworks,
+            "databases": databases,
+            "tools": tools,
+            "stars": repo.stars or 0,
+            "file_count": repo.file_count or 0,
+        },
         "documentation": {
-            doc.doc_type: doc.content
-            for doc in docs
-        }
+            "readme": doc_map.get("readme", ""),
+            "setup_guide": doc_map.get("setup", ""),
+            "architecture": doc_map.get("architecture", ""),
+        },
+        "scripts": {
+            "bash": bash_script,
+            "powershell": powershell_script,
+            "docker_compose": docker_compose,
+        },
     }

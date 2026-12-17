@@ -1,34 +1,48 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from .database import engine, Base
+
+from .api import docs, repos
 from .config import get_settings
-from .api import repos, docs
+from .database import init_db
 
 settings = get_settings()
 
-Base.metadata.create_all(bind=engine)
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Initialize database tables at application startup without breaking imports."""
+    init_db()
+    yield
+
 
 app = FastAPI(
     title=settings.app_name,
     description="AI-Powered Developer Onboarding Platform",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # ← Allow ALL origins during development
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+cors_origins = settings.parsed_cors_origins()
+if cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type"],
+    )
 
 app.include_router(repos.router)
 app.include_router(docs.router)
 
+
 @app.get("/")
-async def root():
+def root():
     return {"message": "Welcome to DevOnboard API", "version": "1.0.0"}
 
+
 @app.get("/health")
-async def health():
+def health():
     return {"status": "healthy"}

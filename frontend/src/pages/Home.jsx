@@ -126,17 +126,17 @@ export default function Home() {
         </div>
 
         {/* Headline */}
-        <h1 className="text-4xl sm:text-5xl md:text-7xl font-bold text-white mb-6 leading-tight">
-          Onboard developers
+        <h1 className="text-4xl sm:text-5xl md:text-6xl font-bold text-white mb-6 leading-tight max-w-4xl mx-auto">
+          Turn GitHub repositories into
           <span className="block text-transparent bg-clip-text bg-gradient-to-r from-blue-400 to-cyan-400">
-            10x faster
+            onboarding guides
           </span>
         </h1>
 
         {/* Subheadline */}
         <p className="text-lg sm:text-xl text-slate-400 mb-10 sm:mb-12 max-w-2xl mx-auto leading-relaxed">
-          Paste any public GitHub URL and get a professional README, setup guides,
-          and platform-specific setup scripts in seconds.
+          Paste a public GitHub repository URL to generate documentation,
+          architecture guides and cross-platform setup scripts.
         </p>
 
         {/* Input Form */}
@@ -245,21 +245,21 @@ export default function Home() {
         </div>
       </section>
 
-      {/* Stats Section */}
+      {/* Capabilities Section */}
       <section className="max-w-7xl mx-auto px-4 pb-16">
         <div className="bg-slate-800/30 border border-slate-700/50 rounded-2xl p-6 sm:p-8">
           <div className="grid grid-cols-2 md:grid-cols-4 gap-6 text-center">
             {[
-              { value: '85%', label: 'Faster Onboarding' },
-              { value: '30s', label: 'Generation Time' },
-              { value: '3+', label: 'Script Formats' },
-              { value: '100%', label: 'Automated' },
-            ].map((stat, i) => (
+              { value: '3 Documents', label: 'README, Setup & Architecture' },
+              { value: '2 Setup Scripts', label: 'Bash & PowerShell' },
+              { value: 'Commit-Based Cache', label: 'Reuse generated documentation' },
+              { value: 'ZIP Export', label: 'Download your onboarding package' },
+            ].map((item, i) => (
               <div key={i}>
-                <div className="text-2xl sm:text-3xl font-bold text-blue-400 mb-1">
-                  {stat.value}
+                <div className="text-xl sm:text-2xl font-bold text-blue-400 mb-1">
+                  {item.value}
                 </div>
-                <div className="text-slate-400 text-xs sm:text-sm">{stat.label}</div>
+                <div className="text-slate-400 text-xs sm:text-sm">{item.label}</div>
               </div>
             ))}
           </div>
